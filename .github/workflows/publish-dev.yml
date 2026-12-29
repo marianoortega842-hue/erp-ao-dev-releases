@@ -1,0 +1,128 @@
+name: Publish ERP AO DEV
+on:
+  push:
+    branches: ['staging/**']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-erp-ao-dev
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'marianoortega842-hue/erp-ao-dev-releases' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Validate staging and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          base=$(git rev-parse HEAD^)
+          [[ "$GITHUB_REF_NAME" =~ ^staging/[0-9]+-[0-9]+$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" == "$base" ]]
+
+          cd incoming
+          version=$(jq -er '.version | strings' metadata.json)
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
+          tag="v$version"
+          exe="ERP-AO-DEV_${version}_x64-setup.exe"
+          alias=ERP-AO-DEV-setup.exe
+          diff -u <(printf 'incoming/%s\n' "$exe" "$exe.sig" latest.json metadata.json | sort) \
+            <(git -C .. diff --name-only --no-renames "$base" HEAD | sort)
+          for file in "$exe" "$exe.sig" latest.json metadata.json; do
+            [[ -s "$file" && -f "$file" && ! -L "$file" ]]
+          done
+
+          jq -e --arg exe "$exe" --arg v "$version" '
+            def valid: type == "string" and test("^(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})$") and
+              (split(".") | all(tonumber <= 65535));
+            def successor:
+              if . == null then "1.0.0"
+              else split(".") | map(tonumber) |
+                if .[2] < 65535 then .[2] += 1
+                elif .[1] < 65535 then .[1] += 1 | .[2] = 0
+                else .[0] += 1 | .[1:] = [0,0] end | join(".")
+              end;
+            has("previous") and .version == $v and (.version | valid) and
+            (.previous == null or (.previous | valid)) and (.previous | successor) == $v and
+            (.commit | test("^[0-9a-f]{40}$")) and
+            (.hashes | keys == ([$exe, $exe+".sig", "latest.json"] | sort)) and
+            (.hashes | all(.[]; test("^[0-9a-f]{64}$")))
+          ' metadata.json
+          jq -r '.hashes | to_entries[] | .value + "  " + .key' metadata.json > "$RUNNER_TEMP/checksums"
+          sha256sum -c "$RUNNER_TEMP/checksums"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$exe"
+          jq -e --arg v "$version" --arg url "$url" --rawfile sig "$exe.sig" '
+            ($sig | test("^[A-Za-z0-9+/]+=*$")) and (.pub_date | fromdateiso8601 > 0) and
+            . == {version:$v, notes:("ERP AO DEV " + $v), pub_date:.pub_date,
+                  platforms:{"windows-x86_64":{url:$url,signature:$sig}}}
+          ' latest.json
+
+          check_channel() {
+            [[ "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" == "$base" ]]
+            [[ "$(gh api "$api/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" == "$GITHUB_SHA" ]]
+            gh api "$api/git/matching-refs/tags/$tag" | jq -e --arg tag "$tag" 'all(.[]; .ref != "refs/tags/"+$tag)'
+            gh api "$api/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+            if jq -e 'type == "array" and all(.[]; .draft == true)' "$RUNNER_TEMP/releases.json"; then
+              jq -e '.previous == null' metadata.json
+            else
+              latest=$(gh api "$api/releases/latest" --jq .tag_name)
+              jq -e --arg tag "$latest" '.previous != null and ("v"+.previous) == $tag' metadata.json
+            fi
+          }
+
+          check_channel
+          marker="ERP AO DEV $(sha256sum metadata.json | cut -d' ' -f1)"
+          draft=$(jq -er --arg tag "$tag" --arg base "$base" --arg marker "$marker" '
+            map(select(.tag_name == $tag)) |
+            if length == 0 then "new"
+            elif length == 1 and .[0].draft and .[0].target_commitish == $base and
+              .[0].body == $marker and .[0].author.login == "github-actions[bot]" then .[0].id
+            else error("Conflicting release") end
+          ' "$RUNNER_TEMP/releases.json")
+          if [[ "$draft" == new ]]; then
+            draft=$(gh api -X POST "$api/releases" -f tag_name="$tag" -f target_commitish="$base" \
+              -f name="ERP AO DEV $version" -f body="$marker" -F draft=true --jq .id)
+          fi
+
+          cp "$exe" "$alias"
+          assets=("$exe" "$exe.sig" "$alias" latest.json)
+          gh api "$api/releases/$draft" > "$RUNNER_TEMP/draft.json"
+          jq -e --arg base "$base" --arg tag "$tag" --arg marker "$marker" '
+            .draft and (.prerelease == false) and .target_commitish == $base and
+            .tag_name == $tag and .body == $marker
+          ' "$RUNNER_TEMP/draft.json"
+          for file in "${assets[@]}"; do
+            if ! jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$RUNNER_TEMP/draft.json" >/dev/null; then
+              gh release upload "$tag" "$file"
+            fi
+          done
+
+          verify_assets() {
+            gh api "$api/releases/$draft" > "$RUNNER_TEMP/inventory.json"
+            diff -u <(printf '%s\n' "${assets[@]}" | sort) <(jq -r '.assets[].name' "$RUNNER_TEMP/inventory.json" | sort)
+            for file in "${assets[@]}"; do
+              id=$(jq -er --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") | .id' "$RUNNER_TEMP/inventory.json")
+              gh api -H 'Accept: application/octet-stream' "$api/releases/assets/$id" > "$RUNNER_TEMP/download"
+              cmp "$file" "$RUNNER_TEMP/download"
+            done
+          }
+          verify_assets
+          check_channel
+          gh api -X PATCH "$api/releases/$draft" -F draft=false -F prerelease=false -f make_latest=true > /dev/null
+          [[ "$(gh api "$api/git/ref/tags/$tag" --jq .object.sha)" == "$base" ]]
+          [[ "$(gh api "$api/releases/latest" --jq .tag_name)" == "$tag" ]]
+          verify_assets
+          gh api -X DELETE "$api/git/refs/heads/$GITHUB_REF_NAME"
